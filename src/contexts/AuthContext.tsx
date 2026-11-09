@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, ReactNode } from "react";
+import { createContext, useContext, useEffect, useState, ReactNode, type Context } from "react";
 import { User, Session } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
 
@@ -12,7 +12,7 @@ interface AuthContextType {
 }
 
 // Single shared instance so hot-reload never creates a mismatched second context.
-const g = globalThis as unknown as { __authContext?: React.Context<AuthContextType | undefined> };
+const g = globalThis as unknown as { __authContext?: Context<AuthContextType | undefined> };
 const AuthContext = g.__authContext ?? (g.__authContext = createContext<AuthContextType | undefined>(undefined));
 
 export function AuthProvider({ children }: { children: ReactNode }) {
