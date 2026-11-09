@@ -11,7 +11,9 @@ interface AuthContextType {
   signOut: () => Promise<void>;
 }
 
-const AuthContext = createContext<AuthContextType | undefined>(undefined);
+// Single shared instance so hot-reload never creates a mismatched second context.
+const g = globalThis as unknown as { __authContext?: React.Context<AuthContextType | undefined> };
+const AuthContext = g.__authContext ?? (g.__authContext = createContext<AuthContextType | undefined>(undefined));
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
