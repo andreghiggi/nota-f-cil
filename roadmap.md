@@ -1,0 +1,2 @@
+- [ ] Travas: pool de numeração não reaproveitar autorizadas/canceladas; validar AAMM na recuperação 539
+- [x] Cancelamento NFC-e Mecânica Matiuz falhando: investigar, corrigir e cancelar
