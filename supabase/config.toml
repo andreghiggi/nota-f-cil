@@ -1,4 +1,4 @@
-project_id = "vdzkhealunurfgrujekg"
+project_id = "agilize-vps"
 
 [functions.nfce-api]
 verify_jwt = false
