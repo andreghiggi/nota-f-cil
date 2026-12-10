@@ -1,6 +1,6 @@
 /**
  * Edge Function v2 — fornecedora de dados para fiscalflow.
- * Deploy na VPS (projeto nota-f-cil): supabase/functions/monitoring-snapshot/index.ts
+ * Deploy no Lovable (projeto nota-f-cil): supabase/functions/monitoring-snapshot/index.ts
  *
  * Secrets: MONITORING_API_KEY, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
  * Opcional: API2_PUBLIC_URL

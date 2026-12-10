@@ -228,6 +228,41 @@ Deno.serve(async (req) => {
     }
 
     // =====================================================================
+    // GET /certificado/exportar — devolve o PFX (base64) e a senha do PROPRIO CNPJ do token.
+    // Uso: o Emit repassa o certificado a APINext (CIOT) sem o cliente reenviar o arquivo.
+    // Exige permissao gerenciar/admin; cada leitura fica no log.
+    // =====================================================================
+    if (method === 'GET' && route === 'certificado/exportar') {
+      if (!permissoes.includes('gerenciar') && !permissoes.includes('admin')) {
+        return jsonResponse({ success: false, error: 'Permissão insuficiente para exportar o certificado.' }, 403);
+      }
+      const { data: cert } = await supabase
+        .from('certificados_digitais')
+        .select('arquivo_path, senha_hash, data_vencimento')
+        .eq('empresa_id', empresa_id)
+        .maybeSingle();
+      if (!cert?.arquivo_path) {
+        return jsonResponse({ success: false, error: 'Nenhum certificado encontrado para este CNPJ.' }, 404);
+      }
+      const { data: fileData, error: fileError } = await supabase.storage.from('certificados').download(cert.arquivo_path);
+      if (fileError || !fileData) {
+        return jsonResponse({ success: false, error: 'Não foi possível ler o arquivo do certificado.' }, 500);
+      }
+      const bytes = new Uint8Array(await fileData.arrayBuffer());
+      let binary = '';
+      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+      console.log(`🔐 certificado/exportar empresa=${empresa_id} token=${token_id} ip=${req.headers.get('x-forwarded-for') || 'unknown'}`);
+      return jsonResponse({
+        success: true,
+        data: {
+          certificado_base64: btoa(binary),
+          senha: cert.senha_hash ? atob(cert.senha_hash) : '',
+          validade: cert.data_vencimento,
+        },
+      });
+    }
+
+    // =====================================================================
     // GET /csc  — status do CSC (nunca retorna o CSC completo)
     // =====================================================================
     if (method === 'GET' && (route === 'csc' || route === 'nfce/csc')) {
@@ -308,6 +343,7 @@ Deno.serve(async (req) => {
           const isPF = empresa.tipo_pessoa === 'PF';
           const crtMap: Record<string, number> = {
             simples_nacional: 1,
+            mei: 4,
             lucro_presumido: 3,
             lucro_real: 3,
           };
@@ -389,7 +425,7 @@ Deno.serve(async (req) => {
         .eq('id', empresa_id)
         .single();
 
-      const tipoToModelo = (t: string) => t === 'nfe' ? '55' : t === 'nfce' ? '65' : '58';
+      const tipoToModelo = (t: string) => t === 'nfe' ? '55' : t === 'nfce' ? '65' : t === 'mdfe' ? '58' : t === 'cte' ? '57' : t === 'cteos' ? '67' : '99';
 
       const modeloFiltro = url.searchParams.get('modelo') || '';
       const byCanon = new Map<string, {
@@ -544,9 +580,9 @@ Deno.serve(async (req) => {
 
       const serie = normalizeSerieFiscal(serieRaw);
 
-      const tipo = modelo === '55' ? 'nfe' : modelo === '65' ? 'nfce' : modelo === '58' ? 'mdfe' : null;
+      const tipo = modelo === '55' ? 'nfe' : modelo === '65' ? 'nfce' : modelo === '58' ? 'mdfe' : modelo === '57' ? 'cte' : modelo === '67' ? 'cteos' : null;
       if (!tipo) {
-        return jsonResponse({ success: false, error: 'Modelo inválido. Use 55, 65 ou 58.' }, 400);
+        return jsonResponse({ success: false, error: 'Modelo inválido. Use 55, 65, 58, 57 ou 67.' }, 400);
       }
 
       const { data: existingRows } = await supabase

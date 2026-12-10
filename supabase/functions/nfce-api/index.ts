@@ -822,9 +822,12 @@ Deno.serve(async (req) => {
       // Cancel via fiscal API (SEFAZ)
       let cancelResult: any = null;
       try {
-        const { data: fiscalResult, error: fiscalError } = await supabase.functions.invoke('fiscal-api', {
-          body: { action: 'cancel_nfce', nfce_id: nfceId }
-        });
+        console.log(`🧾 nfce-api cancelar ${nfceId}: chamando fiscal-api`);
+        const { data: fiscalResult, error: fiscalError } = await Promise.race([
+          supabase.functions.invoke('fiscal-api', { body: { action: 'cancel_nfce', nfce_id: nfceId } }),
+          new Promise<any>((resolve) => setTimeout(() => resolve({ data: null, error: { message: 'Tempo esgotado aguardando a SEFAZ (45s)' } }), 45000)),
+        ]);
+        console.log(`🧾 nfce-api cancelar ${nfceId}: retorno`, fiscalError?.message || JSON.stringify(fiscalResult || {}).slice(0, 300));
 
         if (!fiscalError && fiscalResult?.success) {
           cancelResult = fiscalResult.data;

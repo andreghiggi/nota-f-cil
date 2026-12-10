@@ -148,6 +148,8 @@ export async function handleNfseEmit(supabase: any, ensureRegistered: EnsureRegi
         pAliq: nfse.aliquota_iss != null ? Number(nfse.aliquota_iss) : undefined,
         issRetido: Number(nfse.iss_retido ?? 1),
       },
+      // tributacao IBS/CBS escolhida no cadastro de servicos; a API2 so usa com o grupo ligado no ambiente
+      ibs_cbs: p.ibs_cbs || undefined,
     },
   };
 
