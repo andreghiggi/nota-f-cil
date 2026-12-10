@@ -155,6 +155,54 @@ async function executarTarefa(tarefa: Tarefa, forcar: boolean) {
   }
 }
 
+
+async function executarDfeSync(): Promise<{ processed: number; errors: number; error?: string }> {
+  const { data: controles, error: qErr } = await supabase
+    .from('dfe_distribuicao_controle')
+    .select('empresa_id, intervalo_minutos, ultima_consulta')
+    .eq('ativo', true);
+  if (qErr) return { processed: 0, errors: 1, error: qErr.message };
+
+  const now = Date.now();
+  const pendentes = (controles || []).filter((c) => {
+    if (!c.ultima_consulta) return true;
+    const mins = c.intervalo_minutos ?? 15;
+    return now - new Date(c.ultima_consulta).getTime() > mins * 60_000;
+  });
+
+  let processed = 0;
+  let errors = 0;
+  for (const row of pendentes) {
+    try {
+      const res = await fetch(`${SUPABASE_URL}/functions/v1/dfe-api/sync`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${SERVICE_KEY}`,
+          apikey: SERVICE_KEY,
+          'x-internal-cron': 'true',
+        },
+        body: JSON.stringify({ empresa_id: row.empresa_id }),
+      });
+      if (!res.ok) {
+        const txt = await res.text();
+        errors++;
+        console.warn(`dfe-sync ${row.empresa_id}: ${res.status} ${txt.slice(0, 200)}`);
+      } else {
+        processed++;
+      }
+    } catch (e) {
+      errors++;
+      console.warn(`dfe-sync ${row.empresa_id}: ${(e as Error).message}`);
+    }
+  }
+  if (errors > 0 && processed === 0 && pendentes.length > 0) {
+    return { processed, errors, error: `${errors} empresa(s) falharam no sync DF-e` };
+  }
+  return { processed, errors };
+}
+
+
 /** Rotinas próprias do banco (não passam por edge function) */
 async function rotinasBanco(forcar: boolean) {
   const saidas: unknown[] = [];
@@ -166,9 +214,9 @@ async function rotinasBanco(forcar: boolean) {
     if (pegou === true) {
       const { data: runId } = await supabase.rpc('job_run_start', { p_job: 'dfe-sync' });
       try {
-        const { error } = await supabase.rpc('dfe_sync_all_empresas');
-        if (error) throw new Error(error.message);
-        await supabase.rpc('job_run_finish', { p_run_id: runId, p_status: 'ok', p_processed: 0, p_errors: 0, p_erro: null, p_detalhes: null });
+        const syncResult = await executarDfeSync();
+        if (syncResult.error) throw new Error(syncResult.error);
+        await supabase.rpc('job_run_finish', { p_run_id: runId, p_status: 'ok', p_processed: syncResult.processed, p_errors: syncResult.errors, p_erro: null, p_detalhes: null });
         saidas.push({ tarefa: 'dfe-sync', resultado: 'ok' });
       } catch (e) {
         const msg = (e as Error)?.message ?? String(e);
