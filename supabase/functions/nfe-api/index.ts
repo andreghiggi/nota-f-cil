@@ -281,6 +281,90 @@ function derivarTpNF(itens: Array<{ cfop?: string }>): { tpNF: number | null; cf
   return { tpNF, cfops };
 }
 
+/** GTIN: aceita cean, ean_gtin, gtin, ean, codigo_barras (nesta ordem); só GTIN-8/12/13/14 com DV correto. */
+function gtinValido(v: unknown): string | null {
+  const s = String(v ?? '').trim();
+  if (!/^\d+$/.test(s) || ![8, 12, 13, 14].includes(s.length) || /^(\d)\1+$/.test(s)) return null;
+  const d = s.split('').map(Number);
+  const dv = d.pop()!;
+  let soma = 0;
+  d.reverse().forEach((n, i) => { soma += n * (i % 2 === 0 ? 3 : 1); });
+  return (10 - (soma % 10)) % 10 === dv ? s : null;
+}
+function resolverGtin(fontes: Array<Record<string, any> | null | undefined>): { cean: string | null; cean_trib: string | null } {
+  const pick = (campos: string[]) => {
+    for (const c of campos) for (const f of fontes) { const g = gtinValido(f?.[c]); if (g) return g; }
+    return null;
+  };
+  const cean = pick(['cean', 'ean_gtin', 'gtin', 'ean', 'codigo_barras']);
+  const cean_trib = pick(['cean_trib', 'gtin_tributavel']) || cean;
+  return { cean, cean_trib };
+}
+
+// ===== Destinatario NF-e: aceita nomes alternativos (ex.: ComandaTech) e, em producao, exige endereco completo =====
+function primeiroValorDest(...vals: unknown[]): string | undefined {
+  for (const v of vals) {
+    if (v !== undefined && v !== null && typeof v !== 'object' && String(v).trim() !== '') return String(v).trim();
+  }
+  return undefined;
+}
+
+/** Preenche os campos no formato da API a partir de nomes alternativos. Nunca sobrescreve o que ja veio no formato certo. */
+function normalizarDestinatarioNfe(payload: any): void {
+  const d = payload?.destinatario;
+  if (!d || typeof d !== 'object') return;
+  const e: any = d.endereco && typeof d.endereco === 'object' ? d.endereco : {};
+  const enderecoTexto = typeof d.endereco === 'string' ? d.endereco : undefined;
+  const preencher = (campo: string, ...candidatos: unknown[]) => {
+    if (primeiroValorDest(d[campo]) !== undefined) return;
+    const v = primeiroValorDest(...candidatos);
+    if (v !== undefined) d[campo] = v;
+  };
+  preencher('cpf_cnpj', d.cnpj_cpf, d.cnpj, d.cpf, d.documento);
+  preencher('nome', d.razao_social, d.xNome, d.nome_razao_social);
+  preencher('logradouro', e.logradouro, e.xLgr, d.xLgr, enderecoTexto);
+  preencher('numero', e.numero, e.nro, d.nro);
+  preencher('complemento', e.complemento, e.xCpl, d.xCpl);
+  preencher('bairro', e.bairro, e.xBairro, d.xBairro);
+  preencher('municipio', e.municipio, e.cidade, e.xMun, d.cidade, d.xMun);
+  preencher('codigo_municipio', e.codigo_municipio, e.cMun, e.codigo_ibge, d.cMun, d.codigo_ibge);
+  preencher('uf', e.uf, e.UF, d.UF);
+  preencher('cep', e.cep, e.CEP, d.CEP);
+  preencher('ie', d.inscricao_estadual, d.IE);
+  preencher('telefone', d.fone, e.telefone, e.fone);
+  if (typeof d.uf === 'string') d.uf = d.uf.trim().toUpperCase();
+  if (typeof d.cep === 'string') d.cep = d.cep.replace(/\D/g, '');
+}
+
+/** Campos que a SEFAZ exige do destinatario de uma NF-e (modelo 55) em operacao interna/interestadual. */
+function validarDestinatarioNfe(payload: any): Array<{ item: number; campo: string; mensagem: string }> {
+  const erros: Array<{ item: number; campo: string; mensagem: string }> = [];
+  const add = (campo: string, mensagem: string) => erros.push({ item: 0, campo: campo ? `destinatario.${campo}` : 'destinatario', mensagem });
+  const d = payload?.destinatario;
+  if (!d || typeof d !== 'object') {
+    add('', 'Destinatário é obrigatório na NF-e modelo 55. Envie o objeto "destinatario".');
+    return erros;
+  }
+  const uf = String(d.uf ?? '').trim().toUpperCase();
+  const idDest = Number((payload as any).id_dest ?? (payload as any).idDest ?? 0);
+  const exterior = uf === 'EX' || idDest === 3;
+  if (!primeiroValorDest(d.nome)) add('nome', 'Nome/razão social do destinatário é obrigatório (envie "nome" ou "razao_social").');
+  if (exterior) {
+    if (!primeiroValorDest(d.id_estrangeiro, d.idEstrangeiro)) add('id_estrangeiro', 'Operação com o exterior exige o documento do estrangeiro (id_estrangeiro).');
+    return erros;
+  }
+  const doc = String(d.cpf_cnpj ?? '').replace(/\D/g, '');
+  if (doc.length !== 11 && doc.length !== 14) add('cpf_cnpj', 'CPF (11 dígitos) ou CNPJ (14 dígitos) do destinatário é obrigatório (envie "cpf_cnpj", "cpf" ou "cnpj").');
+  if (!primeiroValorDest(d.logradouro)) add('logradouro', 'Logradouro do destinatário é obrigatório (envie "logradouro" ou "endereco.logradouro").');
+  if (!primeiroValorDest(d.numero)) add('numero', 'Número do endereço do destinatário é obrigatório (use "S/N" se não houver).');
+  if (!primeiroValorDest(d.bairro)) add('bairro', 'Bairro do destinatário é obrigatório.');
+  if (!primeiroValorDest(d.municipio)) add('municipio', 'Município do destinatário é obrigatório.');
+  if (!/^\d{7}$/.test(String(d.codigo_municipio ?? '').replace(/\D/g, ''))) add('codigo_municipio', 'Código IBGE do município do destinatário (7 dígitos) é obrigatório.');
+  if (!/^[A-Z]{2}$/.test(uf)) add('uf', 'UF do destinatário é obrigatória (2 letras, ex.: RS). Sem UF a operação seria tratada como exterior e rejeitada pela SEFAZ (cStat 720).');
+  if (String(d.cep ?? '').replace(/\D/g, '').length !== 8) add('cep', 'CEP do destinatário é obrigatório (8 dígitos).');
+  return erros;
+}
+
 function shouldDeferTransmit(payload: NFePayload): boolean {
   const p = payload as Record<string, unknown>;
   return p.transmitir === false
@@ -497,7 +581,7 @@ Deno.serve(async (req) => {
       const regimeIn = String(body.regime_tributario || '').toLowerCase();
       const crtIn = Number(body.crt ?? body.codigo_regime_tributario ?? 0);
       const regimeTributario =
-        ['simples_nacional', 'lucro_presumido', 'lucro_real'].includes(regimeIn)
+        ['simples_nacional', 'mei', 'lucro_presumido', 'lucro_real'].includes(regimeIn)
           ? regimeIn
           : crtIn === 3 ? 'lucro_presumido' : crtIn === 2 ? 'simples_nacional' : 'simples_nacional';
 
@@ -874,6 +958,26 @@ Deno.serve(async (req) => {
       }
 
       const payload: NFePayload = await req.json();
+
+      // ===== Trava de ambiente: o payload pede HOMOLOGAÇÃO mas o token é de PRODUÇÃO => recusa (evita emitir de verdade sem querer) =====
+      {
+        const brutoAmb = String((payload as any)?.ambiente ?? (payload as any)?.tpAmb ?? (payload as any)?.tp_amb ?? '')
+          .trim().toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+        const pedeHomologacao = brutoAmb === '2' || brutoAmb === 'hom' || brutoAmb.startsWith('homolog');
+        if (pedeHomologacao && String(ambiente) === 'producao') {
+          return new Response(
+            JSON.stringify({
+              success: false,
+              error: 'Ambiente divergente: o pedido pede HOMOLOGAÇÃO, mas o token da API é de PRODUÇÃO. Nada foi emitido. Use o token de homologação ou remova/ajuste o campo "ambiente".',
+              code: 'AMBIENTE_DIVERGENTE',
+              ambiente_pedido: 'homologacao',
+              ambiente_token: 'producao',
+            }),
+            { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+          );
+        }
+      }
+
       payload.itens = (payload.itens || []).map((item: any) => normalizeReformaPayloadItem({
         ...item,
         codigo: String(item.codigo ?? item.cProd ?? item.codigo_produto ?? item.cod_produto ?? '').trim(),
@@ -897,7 +1001,7 @@ Deno.serve(async (req) => {
         .single();
 
       // ===== Validação prévia por item (CST/CSOSN) =====
-      const isSimples = empresaData?.regime_tributario === 'simples_nacional' || empresaData?.regime_tributario === 'simples_excesso';
+      const isSimples = empresaData?.regime_tributario === 'simples_nacional' || empresaData?.regime_tributario === 'mei' || empresaData?.regime_tributario === 'simples_excesso';
       const erros: Array<{ item: number; campo: string; mensagem: string }> = [];
       payload.itens.forEach((it, idx) => {
         const n = idx + 1;
@@ -932,7 +1036,9 @@ Deno.serve(async (req) => {
           const cst = String(it.cst_icms || '');
           if (['00','10','20','51','70','90'].includes(cst)) {
             req((it.base_calculo_icms ?? 0) > 0 || (it.aliquota_icms ?? 0) === 0, 'base_calculo_icms', `CST ${cst} exige base de cálculo ICMS`);
-            req((it.aliquota_icms ?? 0) > 0, 'aliquota_icms', `CST ${cst} exige alíquota ICMS`);
+            // CST 51 (diferimento): alíquota 0 é válida (ex.: transferência entre estabelecimentos, vBC/pICMS zerados);
+            // o motor (fiscal_guard_cst51) zera/recalcula o grupo conforme o diferimento.
+            if (cst !== '51') req((it.aliquota_icms ?? 0) > 0, 'aliquota_icms', `CST ${cst} exige alíquota ICMS`);
           }
           if (['20','70'].includes(cst)) {
             req((it.p_red_bc ?? 0) > 0, 'p_red_bc', `CST ${cst} exige % redução de BC (p_red_bc)`);
@@ -959,6 +1065,23 @@ Deno.serve(async (req) => {
           JSON.stringify({ error: 'Validação prévia falhou', code: 'VALIDATION_ERROR', erros }),
           { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
         );
+      }
+
+      // ===== Destinatário: aceita formatos alternativos e, em PRODUÇÃO, recusa na hora se faltar campo exigido pela SEFAZ =====
+      normalizarDestinatarioNfe(payload);
+      if (String(ambiente) === 'producao') {
+        const errosDest = validarDestinatarioNfe(payload);
+        if (errosDest.length > 0) {
+          return new Response(
+            JSON.stringify({
+              success: false,
+              error: 'Destinatário incompleto: ' + errosDest.map((e) => e.campo.replace('destinatario.', '')).join(', '),
+              code: 'VALIDATION_ERROR',
+              erros: errosDest,
+            }),
+            { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+          );
+        }
       }
 
       // ===== Validação de CFOP e derivação de tpNF =====
@@ -1174,6 +1297,7 @@ Deno.serve(async (req) => {
           nfe_id: nfeData.id,
           numero_item: index + 1,
           codigo_produto: item.codigo,
+          ...(() => { const g = resolverGtin([item as any]); return { cean: g.cean, cean_trib: g.cean_trib }; })(),
           descricao: item.descricao,
           ncm: item.ncm,
           cfop: item.cfop,
@@ -1292,6 +1416,35 @@ Deno.serve(async (req) => {
         }
       } else {
         console.log(`[nfe-api] Emissão adiada (pendente) NF-e ${nfeData.numero} — aguardando reprocessar/transmitir`);
+      }
+
+      // Se a emissão síncrona não concluiu (ex.: rejeição da SEFAZ), devolve o estado REAL da nota, nunca o "pendente" antigo.
+      if (!emitResult && !deferTransmit) {
+        try {
+          const { data: atual } = await supabase
+            .from('nfe')
+            .select('id, numero, serie, status, ambiente, chave_acesso, protocolo, motivo_retorno, erro_processamento, valor_total, created_at')
+            .eq('id', nfeData.id)
+            .maybeSingle();
+          if (atual) {
+            let detalhe: any = null;
+            try { detalhe = atual.motivo_retorno ? JSON.parse(atual.motivo_retorno) : null; } catch { /* texto simples */ }
+            const falhou = ['rejeitada', 'erro', 'denegada'].includes(String(atual.status));
+            emitResult = {
+              id: atual.id, numero: atual.numero, serie: atual.serie, status: atual.status, ambiente: atual.ambiente,
+              chave_acesso: atual.chave_acesso ?? null, protocolo: atual.protocolo ?? null,
+              valor_total: atual.valor_total, created_at: atual.created_at,
+              ...(falhou ? {
+                erro: detalhe?.erro ?? detalhe?.xMotivo ?? atual.erro_processamento ?? atual.motivo_retorno ?? 'Nota rejeitada',
+                cStat: detalhe?.cStat ?? null,
+                xMotivo: detalhe?.xMotivo ?? null,
+                motivo_retorno: atual.motivo_retorno ?? null,
+              } : {}),
+            };
+          }
+        } catch (relerErr: any) {
+          console.warn('[nfe-api] não foi possível reler a NF-e após emissão síncrona:', relerErr?.message);
+        }
       }
 
       const responseData = emitResult || {
@@ -1997,6 +2150,7 @@ Deno.serve(async (req) => {
         + (putPayload.valor_frete || 0) + (putPayload.valor_seguro || 0)
         + (putPayload.valor_outras_despesas || 0) + valorIpi;
 
+      normalizarDestinatarioNfe(putPayload);
       const dest = putPayload.destinatario || {} as any;
 
       await supabase.from('nfe').update({
@@ -2048,6 +2202,7 @@ Deno.serve(async (req) => {
           nfe_id: nfeId,
           numero_item: index + 1,
           codigo_produto: item.codigo,
+          ...(() => { const g = resolverGtin([item as any]); return { cean: g.cean, cean_trib: g.cean_trib }; })(),
           descricao: item.descricao,
           ncm: item.ncm, cfop: item.cfop, unidade: item.unidade,
           quantidade: item.quantidade, valor_unitario: item.valor_unitario, valor_total: v,

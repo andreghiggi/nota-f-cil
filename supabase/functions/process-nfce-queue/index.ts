@@ -48,6 +48,44 @@ Deno.serve(async (req) => {
       console.error('⚠️ Sweep órfãs NFC-e falhou:', (sweepErr as Error)?.message);
     }
 
+    // 🚨 Alerta: NFC-e presa em 'processando' há mais de 30 min — não depende
+    // mais só da auto-recuperação silenciosa. Loga um alerta critico (uma vez
+    // por janela de 30 min por nota) para alguém tomar conhecimento mesmo se
+    // o sweep de órfãs falhar.
+    try {
+      const corteAlerta = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+      const { data: presasLongas } = await supabase
+        .from('nfce')
+        .select('id, numero, empresa_id, created_at')
+        .eq('status', 'processando')
+        .lt('created_at', corteAlerta)
+        .limit(50);
+
+      for (const p of presasLongas || []) {
+        const { data: alertaRecente } = await supabase
+          .from('logs_fiscais')
+          .select('id')
+          .eq('nfce_id', p.id)
+          .eq('categoria', 'alerta_critico')
+          .gte('created_at', new Date(Date.now() - 30 * 60 * 1000).toISOString())
+          .maybeSingle();
+        if (alertaRecente) continue;
+
+        console.error(`🚨 NFC-e ${p.numero} presa em 'processando' há mais de 30 min (empresa ${p.empresa_id})`);
+        await supabase.rpc('registrar_log', {
+          p_empresa_id: p.empresa_id,
+          p_nfce_id: p.id,
+          p_token_api_id: null,
+          p_tipo: 'erro',
+          p_categoria: 'alerta_critico',
+          p_mensagem: `NFC-e ${p.numero} presa em 'processando' há mais de 30 minutos — requer verificação manual`,
+          p_detalhes: { criado_em: p.created_at },
+        });
+      }
+    } catch (alertErr) {
+      console.error('⚠️ Alerta de NFC-e presa falhou:', (alertErr as Error)?.message);
+    }
+
 
     // Get pending items from the queue
     const { data: filaItems, error: filaError } = await supabase

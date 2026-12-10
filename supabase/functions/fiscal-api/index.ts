@@ -18,6 +18,32 @@ const FISCAL_API_BASE_URL = Deno.env.get('FISCAL_API_BASE_URL') || Deno.env.get(
 /** Conferir deploy: GET .../fiscal-api?build=1 */
 const FISCAL_API_BUILD_ID = '17jun26-cst51-full-dif-zero';
 
+/**
+ * Texto de "informacoes adicionais": aceita string ou objeto ({contribuinte, fisco, ...}).
+ * Objeto vazio ou sem texto => '' (nunca "[object Object]" no XML e no DANFE).
+ */
+function textoInfAdicional(v: unknown, chaves: string[] = ['contribuinte', 'complementar', 'complementares', 'informacoes_complementares', 'inf_cpl', 'infCpl', 'texto', 'observacao', 'observacoes']): string {
+  if (v === undefined || v === null) return '';
+  if (typeof v === 'string') return v.trim();
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  if (typeof v === 'object') {
+    for (const k of chaves) {
+      const x = (v as Record<string, unknown>)[k];
+      if (typeof x === 'string' && x.trim() !== '') return x.trim();
+    }
+  }
+  return '';
+}
+
+/** Avisa os webhooks que assinam o evento (se houver). Nunca derruba a emissao. */
+async function notificarWebhookNfe(supabase: any, nfeId: string, evento: string): Promise<void> {
+  try {
+    await supabase.functions.invoke('send-webhook', { body: { nfe_id: nfeId, evento } });
+  } catch (e) {
+    console.warn(`[fiscal-api] webhook ${evento} falhou:`, (e as Error)?.message);
+  }
+}
+
 function normalizeIbsCbsCst(raw: unknown): string {
   const digits = String(raw ?? '').replace(/\D/g, '');
   if (/^\d{3}$/.test(digits)) return digits;
@@ -136,6 +162,26 @@ function temReformaNfeFromPayload(payloadEntrada: Record<string, unknown>): bool
   return lista.some((it) => itemTemReformaTributaria(it));
 }
 
+/** GTIN: aceita cean, ean_gtin, gtin, ean, codigo_barras (nesta ordem); só GTIN-8/12/13/14 com DV correto. */
+function gtinValido(v: unknown): string | null {
+  const s = String(v ?? '').trim();
+  if (!/^\d+$/.test(s) || ![8, 12, 13, 14].includes(s.length) || /^(\d)\1+$/.test(s)) return null;
+  const d = s.split('').map(Number);
+  const dv = d.pop()!;
+  let soma = 0;
+  d.reverse().forEach((n, i) => { soma += n * (i % 2 === 0 ? 3 : 1); });
+  return (10 - (soma % 10)) % 10 === dv ? s : null;
+}
+function resolverGtin(fontes: Array<Record<string, any> | null | undefined>): { cean: string | null; cean_trib: string | null } {
+  const pick = (campos: string[]) => {
+    for (const c of campos) for (const f of fontes) { const g = gtinValido(f?.[c]); if (g) return g; }
+    return null;
+  };
+  const cean = pick(['cean', 'ean_gtin', 'gtin', 'ean', 'codigo_barras']);
+  const cean_trib = pick(['cean_trib', 'gtin_tributavel']) || cean;
+  return { cean, cean_trib };
+}
+
 /** Mescla item do banco com payload_entrada (emit-smart envia cst_cbs / aliquota_ibs). */
 function mergeItemComPayloadEntrada(
   dbItem: Record<string, unknown>,
@@ -156,6 +202,8 @@ function mergeItemComPayloadEntrada(
   }) || {};
 
   const merged: Record<string, unknown> = { ...ent, ...dbItem };
+  // GTIN: nfe_itens pode vir nulo; considera banco e payload_entrada
+  { const g = resolverGtin([dbItem as any, ent as any]); merged.cean = g.cean; merged.cean_trib = g.cean_trib; }
 
   if (!merged.cst_ibs_cbs && (ent.cst_cbs || ent.cst_ibs)) {
     merged.cst_ibs_cbs = ent.cst_cbs || ent.cst_ibs;
@@ -321,6 +369,13 @@ const UF_CODIGO: Record<string, string> = {
  * cNF estável derivado do id do documento (+ número/série).
  * Garante que retransmissões gerem XML idêntico → evita 539 "digest diferentes".
  */
+// IE do emitente: preserva ISENTO (o replace de nao-digitos zerava e gerava XML invalido); demais casos so digitos
+function ieEmitenteFiscal(v: unknown): string {
+  const t = String(v ?? '').trim().toUpperCase();
+  if (t === 'ISENTO') return 'ISENTO';
+  return t.replace(/\D/g, '');
+}
+
 function cNFDeterministico(id: string, numero: string | number, serie: string | number): string {
   const base = `${id}|${String(numero)}|${String(serie)}`;
   let h1 = 2166136261;
@@ -871,6 +926,7 @@ async function loadCertificate(supabase: any, empresaId: string): Promise<{ base
 function buildRegisterPayload(empresa: any, apiKey: string, certificate: { base64: string; senha: string } | null) {
   const crtMap: Record<string, number> = {
     'simples_nacional': 1,
+    'mei': 4,
     'lucro_presumido': 3,
     'lucro_real': 3,
   };
@@ -893,7 +949,7 @@ function buildRegisterPayload(empresa: any, apiKey: string, certificate: { base6
     cpf: isPF ? (empresa.cpf || '').replace(/\D/g, '') : '',
     certificado_base64: certificate?.base64 || '',
     senha_certificado: certificate?.senha || '',
-    ie: (empresa.inscricao_estadual || '').replace(/\D/g, ''),
+    ie: ieEmitenteFiscal(empresa.inscricao_estadual),
     crt: crtMap[empresa.regime_tributario] || 1,
     cnae: empresa.cnae_principal || '',
     logradouro: empresa.logradouro || '',
@@ -920,7 +976,7 @@ function buildRegisterPayload(empresa: any, apiKey: string, certificate: { base6
       senha: certificate?.senha || '',
     },
     emitente: {
-      IE: (empresa.inscricao_estadual || '').replace(/\D/g, ''),
+      IE: ieEmitenteFiscal(empresa.inscricao_estadual),
       CRT: crtMap[empresa.regime_tributario] || 1,
       CNAE: empresa.cnae_principal || '',
       xNome: empresa.razao_social,
@@ -1341,6 +1397,8 @@ Deno.serve(async (req) => {
           codigo: codProduto,
           codigo_produto: codProduto,
           cProd: codProduto,
+          // GTIN (cEAN/cEANTrib) — 'SEM GTIN' quando nenhum válido
+          ...(() => { const g = resolverGtin([item, rawEntrada]); return { cean: g.cean || 'SEM GTIN', cEAN: g.cean || 'SEM GTIN', cean_trib: g.cean_trib || 'SEM GTIN', cEANTrib: g.cean_trib || 'SEM GTIN' }; })(),
           ncm: item.ncm,
           cfop: item.cfop,
           unidade: item.unidade,
@@ -1720,7 +1778,7 @@ Deno.serve(async (req) => {
       }
 
       const isPF = empresa.tipo_pessoa === 'PF';
-      const empresaCRT = ({ simples_nacional: 1, lucro_presumido: 3, lucro_real: 3 } as Record<string, number>)[empresa.regime_tributario] || 1;
+      const empresaCRT = ({ simples_nacional: 1, mei: 4, lucro_presumido: 3, lucro_real: 3 } as Record<string, number>)[empresa.regime_tributario] || 1;
       const isSimples = empresaCRT === 1 || empresaCRT === 4;
 
       // Build items with full tax data
@@ -1807,6 +1865,11 @@ Deno.serve(async (req) => {
           ...(item.cnpj_fab ? { cnpj_fab: item.cnpj_fab, CNPJFab: item.cnpj_fab } : {}),
           ...(item.ind_escala ? { ind_escala: item.ind_escala, indEscala: item.ind_escala } : {}),
           ...(item.inf_ad_prod ? { inf_ad_prod: item.inf_ad_prod, infAdProd: item.inf_ad_prod } : {}),
+          // Pedido de compra do cliente (xPed / nItemPed): opcional, vem do Emit por item
+          ...(item.x_ped ? { x_ped: String(item.x_ped).trim().slice(0, 15), xPed: String(item.x_ped).trim().slice(0, 15) } : {}),
+          ...(item.x_ped && item.n_item_ped ? { n_item_ped: String(item.n_item_ped).replace(/\D/g, '').slice(0, 6), nItemPed: String(item.n_item_ped).replace(/\D/g, '').slice(0, 6) } : {}),
+          // DIFAL (ICMSUFDest) calculado pelo Emit: repassado ao motor PHP
+          ...(item.icms_uf_dest && typeof item.icms_uf_dest === 'object' ? { icms_uf_dest: item.icms_uf_dest } : {}),
           // ICMS: regime Simples (CRT 1/4) usa CSOSN; regime Normal (CRT 3) usa CST
           crt: empresaCRT,
           CRT: empresaCRT,
@@ -1951,6 +2014,8 @@ Deno.serve(async (req) => {
         clientePayload.xMun = nfe.dest_municipio || '';
         clientePayload.uf = nfe.dest_uf || '';
         clientePayload.cep = (nfe.dest_cep || '').replace(/\D/g, '');
+        const _cplDest = String(nfe.dest_complemento || '').trim();
+        if (_cplDest) clientePayload.complemento = _cplDest.slice(0, 60);
       }
 
       // Build pagamentos (NT2016/v4: <pag> obrigatório em NF-e modelo 55)
@@ -2155,20 +2220,24 @@ Deno.serve(async (req) => {
 
       // Informações adicionais — aceita vários aliases comuns do ERP
       const infAdicPayload: any = {};
-      const _infCpl = nfe.inf_cpl
-        || payloadEntrada.inf_cpl
-        || payloadEntrada.infCpl
-        || payloadEntrada.informacoes_complementares
-        || payloadEntrada.informacoes_adicionais_contribuinte
-        || payloadEntrada.informacoes_adicionais
-        || payloadEntrada.info_adicional
-        || payloadEntrada.observacoes
-        || null;
-      const _infAdFisco = nfe.inf_ad_fisco
-        || payloadEntrada.inf_ad_fisco
-        || payloadEntrada.infAdFisco
-        || payloadEntrada.informacoes_adicionais_fisco
-        || null;
+      // Cada candidato vira TEXTO; objeto vazio ({}), que antes virava "[object Object]", e ignorado e vale o proximo candidato.
+      const _infCpl = [
+        nfe.inf_cpl,
+        payloadEntrada.inf_cpl,
+        payloadEntrada.infCpl,
+        payloadEntrada.informacoes_complementares,
+        payloadEntrada.informacoes_adicionais_contribuinte,
+        payloadEntrada.informacoes_adicionais,
+        payloadEntrada.info_adicional,
+        payloadEntrada.observacoes,
+      ].map((c) => textoInfAdicional(c)).find((s) => s !== '') || null;
+      const _infAdFisco = [
+        nfe.inf_ad_fisco,
+        payloadEntrada.inf_ad_fisco,
+        payloadEntrada.infAdFisco,
+        payloadEntrada.informacoes_adicionais_fisco,
+        (payloadEntrada.informacoes_adicionais as any)?.fisco,
+      ].map((c) => textoInfAdicional(c, ['fisco', 'inf_ad_fisco', 'infAdFisco', 'texto'])).find((s) => s !== '') || null;
       if (_infCpl) infAdicPayload.infCpl = String(_infCpl);
       if (_infAdFisco) infAdicPayload.infAdFisco = String(_infAdFisco);
 
@@ -2271,6 +2340,11 @@ Deno.serve(async (req) => {
           },
           natureza_operacao: nfe.natureza_operacao || 'VENDA',
           finalidade: nfe.finalidade || '1',
+          chaves_referenciadas: (() => {
+            const raw: any = (payloadEntrada as any).chaves_referenciadas ?? (payloadEntrada as any).chave_referenciada ?? [];
+            const arr = Array.isArray(raw) ? raw : [raw];
+            return arr.map((c: any) => String(c ?? '').replace(/\D/g, '')).filter((c: string) => c.length === 44);
+          })(),
           modalidade_frete: nfe.modalidade_frete || '9',
           cliente: clientePayload,
           // PHP exige array (não stdClass) em fiscal_tag_ibscbs_tot — enviar como JSON array
@@ -2353,7 +2427,7 @@ Deno.serve(async (req) => {
           cMun: empresa.codigo_municipio || '',
           xMun: empresa.municipio || '',
           UF: empresa.uf || '',
-          IE: (empresa.inscricao_estadual || '').replace(/\D/g, ''),
+          IE: ieEmitenteFiscal(empresa.inscricao_estadual),
           ...(isPF
             ? { CPF: (empresa.cpf || '').replace(/\D/g, '') }
             : { CNPJ: (empresa.cnpj || '').replace(/\D/g, '') }),
@@ -2499,6 +2573,7 @@ Deno.serve(async (req) => {
           erro_processamento: `API fiscal retornou resposta inválida (status ${response.status})`,
           motivo_retorno: responseText.substring(0, 500),
         }).eq('id', nfeId);
+        await notificarWebhookNfe(supabase, nfeId, 'nfe.rejeitada');
 
         return new Response(
           JSON.stringify({ error: 'API fiscal retornou resposta inválida', details: responseText.substring(0, 300) }),
@@ -2585,6 +2660,7 @@ Deno.serve(async (req) => {
             chave_acesso: null,
             protocolo: null,
           }).eq('id', nfeId);
+          await notificarWebhookNfe(supabase, nfeId, 'nfe.rejeitada');
           return new Response(
             JSON.stringify({ success: false, error: msg208, code: 'SEFAZ_208', cStat: '208', xMotivo: txtErro || 'CNPJ do destinatario invalido', dest_documento: destDoc || null }),
             { status: 422, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
@@ -2592,9 +2668,10 @@ Deno.serve(async (req) => {
         }
         await supabase.from('nfe').update({
           status: 'rejeitada',
-          erro_processamento: responseData.error || 'Erro na API fiscal',
+          erro_processamento: responseData.error || responseData.erro || responseData.xMotivo || 'Erro na API fiscal',
           motivo_retorno: JSON.stringify(responseData),
         }).eq('id', nfeId);
+        await notificarWebhookNfe(supabase, nfeId, 'nfe.rejeitada');
 
         return errorResponse(
           friendlySefazError(responseData, { acao: 'emitir' }),
@@ -2617,6 +2694,7 @@ Deno.serve(async (req) => {
           erro_processamento: 'Bloqueio de segurança: XML autorizado retornou itens divergentes do payload original',
           motivo_retorno: JSON.stringify({ expectedProductNames, xmlProductNames }),
         }).eq('id', nfeId);
+        await notificarWebhookNfe(supabase, nfeId, 'nfe.rejeitada');
         return new Response(
           JSON.stringify({ error: 'XML autorizado divergente dos itens originais; emissão bloqueada', expectedProductNames, xmlProductNames }),
           { status: 502, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
@@ -2709,7 +2787,8 @@ Deno.serve(async (req) => {
       // Webhook
       try {
         const nfeEvento = updateData.status === 'autorizada' ? 'nfe.autorizada' :
-                         updateData.status === 'rejeitada' ? 'nfe.rejeitada' : null;
+                         updateData.status === 'rejeitada' ? 'nfe.rejeitada' :
+                         updateData.status === 'denegada' ? 'nfe.denegada' : null;
         if (nfeEvento) {
           await supabase.functions.invoke('send-webhook', { body: { nfe_id: nfeId, evento: nfeEvento } });
         }
@@ -3493,6 +3572,7 @@ Deno.serve(async (req) => {
             tamanho: 'A4',
             mostrar_canhoto: mostrarCanhoto,
             modo_compacto: compactDanfe,
+            cancelada: nfe.status === 'cancelada',
           }),
         });
         phpText = await phpResponse.text();
@@ -3962,7 +4042,8 @@ async function handleMdfeEmit(supabase: any, mdfeId: string) {
       // tpEmit SEFAZ: 1=Prestador de Serviço de Transporte (exige seguro), 2=Carga Própria, 3=Prestador CT-e Globalizado
       // Default seguro = carga própria (2) para evitar rejeição 698 quando ERP não envia o campo
       tp_emit: Number(mdfe.tp_emit ?? pe.tp_emit ?? 2),
-      seguros: mdfe.seguros || pe.seguros || [],
+      // coluna mdfe.seguros vem como [] (truthy) e escondia o seguro enviado no payload: so vale se tiver itens
+      seguros: (Array.isArray(mdfe.seguros) && mdfe.seguros.length) ? mdfe.seguros : (Array.isArray(pe.seguros) ? pe.seguros : []),
     },
   };
 
