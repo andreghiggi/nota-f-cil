@@ -13,7 +13,7 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
 };
 
-const FISCAL_API_BASE_URL = 'https://api2.agilizeerp.com.br';
+const FISCAL_API_BASE_URL = Deno.env.get('FISCAL_API_BASE_URL') || Deno.env.get('API2_PUBLIC_URL') || 'https://api2.agilizeerp.com.br';
 
 /** Conferir deploy: GET .../fiscal-api?build=1 */
 const FISCAL_API_BUILD_ID = '17jun26-cst51-full-dif-zero';
@@ -65,10 +65,12 @@ function buildIbscbsBlock(item: Record<string, unknown>, valorTotal: number): Re
 
   const cst = normalizeIbsCbsCst(cstIbsCbs);
   const cClassTrib = normalizeCClassTrib(item.c_class_trib ?? item.cClassTrib);
-  const vbc = +vbcIbsCbs.toFixed(2);
-  const vIbsUf = +(Number(item.valor_ibs_uf ?? (vbc * aliqIbsUf / 100))).toFixed(2);
-  const vIbsMun = +(Number(item.valor_ibs_mun ?? (vbc * aliqIbsMun / 100))).toFixed(2);
-  const vCbs = +(Number(item.valor_cbs ?? (vbc * aliqCbs / 100))).toFixed(2);
+  // Arredondamento half-up (igual ao round() do PHP); toFixed dava 0,01 para 0,015.
+  const rnd2 = (x: number) => Math.round((x + Number.EPSILON) * 100) / 100;
+  const vbc = rnd2(vbcIbsCbs);
+  const vIbsUf = rnd2(Number(item.valor_ibs_uf ?? (vbc * aliqIbsUf / 100)));
+  const vIbsMun = rnd2(Number(item.valor_ibs_mun ?? (vbc * aliqIbsMun / 100)));
+  const vCbs = rnd2(Number(item.valor_cbs ?? (vbc * aliqCbs / 100)));
 
   const gIBSUF: Record<string, unknown> = {
     vBC: vbc,
@@ -284,6 +286,25 @@ function extractChaveNfeFromSefazMessage(raw: any): string {
   return '';
 }
 
+/**
+ * Confere se uma chave de 44 dígitos pertence à nota: CNPJ/CPF do emitente,
+ * modelo, série e número. Evita adotar chave de NF-e referenciada (refNFe)
+ * de outra empresa encontrada no payload/resposta.
+ */
+function chavePertenceANota(
+  chaveRaw: string,
+  opts: { cpfCnpj?: string | null; numero?: string | number | null; serie?: string | number | null; modelo?: string | number | null },
+): boolean {
+  const chave = String(chaveRaw || '').replace(/\D/g, '');
+  if (chave.length !== 44) return false;
+  const doc = String(opts.cpfCnpj || '').replace(/\D/g, '');
+  if (doc && chave.substring(6, 20) !== doc.padStart(14, '0')) return false;
+  if (opts.modelo != null && String(opts.modelo) !== '' && chave.substring(20, 22) !== String(opts.modelo).padStart(2, '0')) return false;
+  if (opts.serie != null && String(opts.serie) !== '' && parseInt(chave.substring(22, 25), 10) !== parseInt(String(opts.serie), 10)) return false;
+  if (opts.numero != null && String(opts.numero) !== '' && parseInt(chave.substring(25, 34), 10) !== parseInt(String(opts.numero), 10)) return false;
+  return true;
+}
+
 // ============================================================================
 // DUPLICIDADE (539): cNF determinístico + montagem de chave + recuperação
 // ============================================================================
@@ -409,7 +430,8 @@ async function recuperarDuplicidade539(opts: {
   });
   if (chaveCalc) candidatas.push(chaveCalc);
   const chaveMsg = extractChaveNfeFromSefazMessage(opts.respostaErro);
-  if (chaveMsg.length === 44) candidatas.push(chaveMsg);
+  const donoNota = { cpfCnpj: opts.cpfCnpj, numero: opts.numero, serie: opts.serie, modelo: opts.modelo };
+  if (chaveMsg.length === 44 && chavePertenceANota(chaveMsg, donoNota)) candidatas.push(chaveMsg);
 
   const unicas = [...new Set(candidatas)];
   const consultUrl = `${FISCAL_API_BASE_URL}/nfe/consulta-chave?api_key=${encodeURIComponent(opts.empresaApiKey)}`;
@@ -434,6 +456,10 @@ async function recuperarDuplicidade539(opts: {
         // A chave/protocolo do infProt retornado pela SEFAZ mandam sobre a consultada
         const chaveProt = String(data?.chave_acesso || data?.chave || '').replace(/\D/g, '');
         updateData.chave_acesso = chaveProt.length === 44 ? chaveProt : (updateData.chave_acesso || chave);
+        if (!chavePertenceANota(String(updateData.chave_acesso), donoNota)) {
+          console.warn(`⛔ ${opts.label}: chave ${updateData.chave_acesso} autorizada é de outra nota — ignorada`);
+          continue;
+        }
         if (!updateData.protocolo && data?.protocolo) updateData.protocolo = String(data.protocolo);
         if (!updateData.data_autorizacao && data?.data_autorizacao) updateData.data_autorizacao = data.data_autorizacao;
         updateData.codigo_retorno = cStat || '100';
@@ -1026,8 +1052,8 @@ function buildNfceClientePayload(rawCliente: any, ambiente: string) {
   const cliente = rawCliente && typeof rawCliente === 'object' ? rawCliente : {};
   const nome = typeof cliente.nome === 'string' && cliente.nome.trim() ? cliente.nome.trim() : undefined;
   const rawDoc = [cliente.cpf, cliente.cnpj, cliente.cpf_cnpj, cliente.documento]
-    .find((value) => typeof value === 'string' && value.trim());
-  const documento = typeof rawDoc === 'string' ? rawDoc.replace(/\D/g, '') : '';
+    .find((value) => (typeof value === 'string' && value.trim()) || typeof value === 'number');
+  const documento = rawDoc !== undefined && rawDoc !== null ? String(rawDoc).replace(/\D/g, '') : '';
 
   if (documento.length > 11) {
     return nome ? { cnpj: documento, nome } : { cnpj: documento };
@@ -1268,7 +1294,12 @@ Deno.serve(async (req) => {
       await supabase.from('nfce').update({ status: 'processando' }).eq('id', nfce_id).not('status', 'in', '(abortada,cancelada,autorizada)');
 
       // Build payload for PHP
-      const clientePayload = buildNfceClientePayload(nfce.payload_entrada?.cliente, empresa.ambiente);
+      // Aceita o consumidor em qualquer um dos blocos equivalentes enviados pelo ERP.
+      const entradaNfce = nfce.payload_entrada || {};
+      const blocoConsumidor = [entradaNfce.cliente, entradaNfce.destinatario, entradaNfce.dest, entradaNfce.consumidor]
+        .find((b: any) => b && typeof b === 'object' && [b.cpf, b.cnpj, b.cpf_cnpj, b.documento]
+          .some((v: any) => (typeof v === 'string' || typeof v === 'number') && String(v).replace(/\D/g, '').length >= 11));
+      const clientePayload = buildNfceClientePayload(blocoConsumidor ?? entradaNfce.cliente, empresa.ambiente);
 
       const itensObj: Record<string, any> = {};
       const payloadItens: any[] = Array.isArray(nfce.payload_entrada?.itens) ? nfce.payload_entrada.itens : [];
@@ -1385,7 +1416,11 @@ Deno.serve(async (req) => {
       const tpEmisNfce = Number((body as any)?.tp_emis ?? (nfce as any).tp_emis ?? 1) === 9 ? 9 : 1;
       const contBlock = tpEmisNfce === 9 ? {
         tpEmis: 9,
-        dhCont: (nfce as any).contingencia_dh || nfce.data_emissao,
+        // TDataHora: sem milissegundos e com offset -03:00 (evita rejeição de schema)
+        dhCont: (() => {
+          const d = new Date((nfce as any).contingencia_dh || nfce.data_emissao || Date.now());
+          return isoSaoPauloFiscal(isNaN(d.getTime()) ? new Date() : d);
+        })(),
         xJust: (nfce as any).contingencia_justificativa || 'SEFAZ indisponivel - emissao em contingencia offline',
       } : { tpEmis: 1 };
       const payload: any = {
@@ -2058,7 +2093,11 @@ Deno.serve(async (req) => {
         : null;
 
       // Transporte (transp + veicTransp + vol) — aceita aliases vindos do ERP (transportador, transportadora, flat)
-      const transpSrc = nfe.transporte || payloadEntrada.transporte || payloadEntrada.transp || payloadEntrada.transportador || payloadEntrada.transportadora || null;
+      const _rootVols = Array.isArray(payloadEntrada.volumes) ? payloadEntrada.volumes : (payloadEntrada.vol ? (Array.isArray(payloadEntrada.vol) ? payloadEntrada.vol : [payloadEntrada.vol]) : null);
+      const _transpBase = nfe.transporte || payloadEntrada.transporte || payloadEntrada.transp || payloadEntrada.transportador || payloadEntrada.transportadora || null;
+      const transpSrc: any = _transpBase
+        ? ((!_transpBase.volumes && !_transpBase.vol && _rootVols) ? { ..._transpBase, volumes: _rootVols } : _transpBase)
+        : (_rootVols ? { volumes: _rootVols } : null);
       let transpPayload: any = null;
       if (transpSrc) {
         const t: any = { modFrete: String(transpSrc.modFrete ?? transpSrc.mod_frete ?? nfe.modalidade_frete ?? '9') };
@@ -2093,16 +2132,23 @@ Deno.serve(async (req) => {
             ...(veic.rntc || veic.RNTC ? { RNTC: veic.rntc || veic.RNTC } : {}),
           };
         }
-        const vols = Array.isArray(transpSrc.volumes) ? transpSrc.volumes : (transpSrc.vol ? [transpSrc.vol] : []);
+        const vols = Array.isArray(transpSrc.volumes) ? transpSrc.volumes : (Array.isArray(transpSrc.vol) ? transpSrc.vol : (transpSrc.vol ? [transpSrc.vol] : []));
         if (vols.length) {
-          t.vol = vols.map((v: any) => ({
-            ...(v.qVol || v.quantidade ? { qVol: v.qVol || v.quantidade } : {}),
-            ...(v.esp || v.especie ? { esp: v.esp || v.especie } : {}),
-            ...(v.marca ? { marca: v.marca } : {}),
-            ...(v.nVol || v.numeracao ? { nVol: v.nVol || v.numeracao } : {}),
-            ...(v.pesoL || v.peso_liquido ? { pesoL: Number(v.pesoL || v.peso_liquido).toFixed(3) } : {}),
-            ...(v.pesoB || v.peso_bruto ? { pesoB: Number(v.pesoB || v.peso_bruto).toFixed(3) } : {}),
-          }));
+          t.vol = vols.map((v: any) => {
+            const q = v.qVol ?? v.q_vol ?? v.quantidade;
+            const n = v.nVol ?? v.n_vol ?? v.numeracao;
+            const pl = v.pesoL ?? v.peso_l ?? v.peso_liquido;
+            const pb = v.pesoB ?? v.peso_b ?? v.peso_bruto;
+            const esp = v.esp ?? v.especie;
+            return {
+              ...(q ? { qVol: q } : {}),
+              ...(esp ? { esp } : {}),
+              ...(v.marca ? { marca: v.marca } : {}),
+              ...(n ? { nVol: n } : {}),
+              ...(pl ? { pesoL: Number(pl).toFixed(3) } : {}),
+              ...(pb ? { pesoB: Number(pb).toFixed(3) } : {}),
+            };
+          });
         }
         transpPayload = t;
       }
@@ -2133,6 +2179,8 @@ Deno.serve(async (req) => {
           contato: empresa.resp_tec_contato,
           email: empresa.resp_tec_email,
           fone: empresa.resp_tec_fone,
+          id_csrt: empresa.resp_tec_id_csrt,
+          csrt: empresa.resp_tec_csrt,
         } : null
       );
       const respTecPayload = rtSrc && (rtSrc.cnpj || rtSrc.CNPJ) ? {
@@ -2140,6 +2188,7 @@ Deno.serve(async (req) => {
         xContato: (rtSrc.contato || rtSrc.xContato || '').toString().slice(0, 60),
         email: rtSrc.email,
         fone: (rtSrc.fone || rtSrc.telefone || '').toString().replace(/\D/g, ''),
+        ...((rtSrc.idCSRT || rtSrc.id_csrt) && (rtSrc.CSRT || rtSrc.csrt) ? { idCSRT: String(rtSrc.idCSRT || rtSrc.id_csrt), CSRT: String(rtSrc.CSRT || rtSrc.csrt) } : {}),
       } : null;
 
       const cNFEstavelNfe = cNFDeterministico(nfe.id, nfe.numero, nfe.serie);
@@ -2518,6 +2567,29 @@ Deno.serve(async (req) => {
       }
 
       if (!response.ok) {
+        const txtErro = String(responseData?.erro || responseData?.error || responseData?.xMotivo || '');
+        const cStatErro = String(responseData?.cStat || responseData?.codigo_retorno || '');
+        if (cStatErro === '208' || /\[?208\]?\s*-?\s*Rejei[cç][aã]o:\s*CNPJ do destinat/i.test(txtErro)) {
+          const p: any = payload || {};
+          const destDoc = String(
+            p?.dest?.CNPJ || p?.dest?.CPF || p?.dest?.cnpj || p?.dest?.cpf ||
+            p?.destinatario?.cnpj || p?.destinatario?.cpf || p?.destinatario?.cpf_cnpj ||
+            p?.cliente?.cnpj || p?.cliente?.cpf || p?.cliente?.cpf_cnpj || ''
+          ).replace(/\D/g, '');
+          const msg208 = `Rejeição 208: CNPJ do destinatário inválido${destDoc ? ` (enviado: ${destDoc})` : ''}. Corrija o CNPJ do destinatário e reenvie.`;
+          await supabase.from('nfe').update({
+            status: 'rejeitada',
+            codigo_retorno: '208',
+            motivo_retorno: msg208,
+            erro_processamento: msg208,
+            chave_acesso: null,
+            protocolo: null,
+          }).eq('id', nfeId);
+          return new Response(
+            JSON.stringify({ success: false, error: msg208, code: 'SEFAZ_208', cStat: '208', xMotivo: txtErro || 'CNPJ do destinatario invalido', dest_documento: destDoc || null }),
+            { status: 422, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+          );
+        }
         await supabase.from('nfe').update({
           status: 'rejeitada',
           erro_processamento: responseData.error || 'Erro na API fiscal',
@@ -3083,16 +3155,24 @@ Deno.serve(async (req) => {
       }
 
       const xmlCand = normalizeFiscalXml(nfe.xml_retorno || nfe.xml_envio || '');
+      const donoNota = {
+        cpfCnpj: (empresa as any)?.cnpj || (empresa as any)?.cpf || null,
+        numero: nfe.numero,
+        serie: nfe.serie,
+        modelo: '55',
+      };
       let chave = String(nfe.chave_acesso || '').replace(/\D/g, '');
+      if (!chavePertenceANota(chave, donoNota)) chave = '';
       if (chave.length !== 44) {
         chave = extractChaveNfeFromXml(xmlCand);
+        if (!chavePertenceANota(chave, donoNota)) chave = '';
       }
       if (chave.length !== 44) {
         chave = extractChaveNfeFromSefazMessage({
           motivo_retorno: nfe.motivo_retorno,
           erro_processamento: nfe.erro_processamento,
-          payload_entrada: nfe.payload_entrada,
         });
+        if (!chavePertenceANota(chave, donoNota)) chave = '';
       }
 
       const payloadEntrada = (nfe.payload_entrada && typeof nfe.payload_entrada === 'object')
@@ -3118,7 +3198,8 @@ Deno.serve(async (req) => {
       const chaveExistente = extractChaveNfeFromSefazMessage(consultData);
       const deveReconsultarChaveExistente = (!response.ok || String(consultData?.cStat || '') === '613')
         && chaveExistente.length === 44
-        && chaveExistente !== chave;
+        && chaveExistente !== chave
+        && chavePertenceANota(chaveExistente, donoNota);
       if (deveReconsultarChaveExistente) {
         console.log(`🔎 NF-e ${nfe.numero}: consulta retornou chave existente ${chaveExistente}; reconsultando por ela`);
         consultBody = { ...consultBody, chave: chaveExistente };
@@ -3140,6 +3221,13 @@ Deno.serve(async (req) => {
       const updateData = buildNfUpdateData(consultData);
       if (updateData.xml_retorno && !xmlContemNfeCompleta(updateData.xml_retorno)) {
         delete updateData.xml_retorno;
+      }
+      if (updateData.chave_acesso && !chavePertenceANota(String(updateData.chave_acesso), donoNota)) {
+        console.warn(`⛔ NF-e ${nfe.numero}: SEFAZ devolveu chave ${updateData.chave_acesso} de outra nota — não gravada`);
+        return new Response(
+          JSON.stringify({ error: 'A consulta retornou a chave de outra nota (provavelmente a NF-e referenciada). Nada foi alterado.' }),
+          { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+        );
       }
       let reformaAusenteNoXmlConsulta = false;
       const xmlConsultaCompleto = normalizeFiscalXml(updateData.xml_retorno || nfe.xml_retorno || nfe.xml_envio || '');
@@ -3334,6 +3422,17 @@ Deno.serve(async (req) => {
       }
 
       let xml = normalizeXmlForDanfe(nfe.xml_retorno) || normalizeXmlForDanfe(nfe.xml_envio);
+
+      if (!xml && nfe.chave_acesso) {
+        const { data: empDono } = await supabase.from('empresas').select('cnpj, cpf').eq('id', nfe.empresa_id).maybeSingle();
+        const docDono = (empDono as any)?.cnpj || (empDono as any)?.cpf || null;
+        if (!chavePertenceANota(String(nfe.chave_acesso), { cpfCnpj: docDono, numero: nfe.numero, modelo: '55' })) {
+          return new Response(
+            JSON.stringify({ error: `A NF-e ${nfe.numero} está com a chave de outra nota gravada (${nfe.chave_acesso}). O XML autorizado dela não existe; é preciso corrigir o status da nota antes de gerar a DANFE.` }),
+            { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+          );
+        }
+      }
 
       // Fallback: nota autorizada sem XML gravado (ex.: recuperada por consulta de chave)
       // → remonta o XML a partir do payload original e anexa o protocolo autorizado.
@@ -4337,7 +4436,20 @@ async function handleCteEmit(supabase: any, cteId: string) {
   let data: any;
   const looksLikeHtml = /<br\s*\/?>|<b>|Fatal error|Stack trace|<html/i.test(text);
   if (looksLikeHtml) {
-    data = { erro: (text.match(/Uncaught[^<]+/i)?.[0] || 'Fatal error PHP na API fiscal CT-e').substring(0, 500), php_error: true };
+    // Extrai o motivo real do erro PHP (Uncaught / Fatal error / mensagem em <b>)
+    const limpo = text
+      .replace(/<br\s*\/?>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const detalhe =
+      limpo.match(/Uncaught[^]{0,400}?(?= in \/| Stack trace|$)/i)?.[0] ||
+      limpo.match(/Fatal error:?[^]{0,400}?(?= in \/| Stack trace|$)/i)?.[0] ||
+      limpo.slice(0, 400);
+    data = {
+      erro: `Falha na API fiscal CT-e: ${detalhe}`.substring(0, 900),
+      php_error: true,
+    };
   } else {
     try { data = JSON.parse(text); } catch { data = { erro: 'Resposta não-JSON da API fiscal', raw: text.substring(0, 500) }; }
   }
