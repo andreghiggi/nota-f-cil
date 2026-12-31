@@ -1130,10 +1130,10 @@ function buildNfceClientePayload(rawCliente: any, ambiente: string) {
 }
 
 function buildNfcePaymentPayload(nfce: any) {
-  return buildPaymentPayload(nfce);
+  return buildPaymentPayload(nfce, '65');
 }
 
-function buildPaymentPayload(doc: any) {
+function buildPaymentPayload(doc: any, modelo: '55' | '65' = '55') {
   const entrada = doc.payload_entrada || {};
   const firstPresent = (...values: any[]) => values.find((value) => value !== undefined && value !== null && value !== '');
   const docTotal = Number(firstPresent(doc.valor_total, entrada.valor_total, entrada.total, 0));
@@ -1155,16 +1155,22 @@ function buildPaymentPayload(doc: any) {
     : rawPag && typeof rawPag === 'object'
       ? (isPaymentLike(rawPag) ? [rawPag] : Object.values(rawPag))
       : (rawPag ? [rawPag] : []);
-  const sourceList = rawList.filter(Boolean).length > 0 ? rawList.filter(Boolean) : [{ tPag: '01', vPag: docTotal }];
+  // SEFAZ 871: NF-e de ajuste (3) e de devolução (4) só aceita "90 - Sem pagamento".
+  const finalidade = String(firstPresent(doc.finalidade, entrada.finalidade, '1'));
+  const exigeSemPagamento = modelo === '55' && (finalidade === '3' || finalidade === '4');
+  const sourceList = exigeSemPagamento
+    ? [{ tPag: '90', vPag: 0 }]
+    : rawList.filter(Boolean).length > 0 ? rawList.filter(Boolean) : [{ tPag: '01', vPag: docTotal }];
 
   const detPag = sourceList.map((p: any) => {
     const card = p?.card ?? p?.cartao ?? p;
     const tPagRaw = firstPresent(p?.tPag, p?.tpag, p?.forma, p?.forma_pagamento, p?.tipo_pagamento, p?.codigo, '01');
     let tPag = String(tPagRaw).replace(/\D/g, '').padStart(2, '0').slice(-2) || '01';
     let rawVPag = Number(firstPresent(p?.vPag, p?.vpag, p?.valor, p?.valor_pagamento, p?.total, docTotal));
-    // tPag=90 (Sem pagamento) só é válido p/ NF de valor zero; com valor > 0 SEFAZ rejeita (cStat 904).
-    // Auto-converter para tPag=99 (Outros) com vPag=valor_total.
-    if (tPag === '90' && docTotal > 0) {
+    // NF-e (55): "90 - Sem pagamento" é válido com a nota tendo valor (remessa, bonificação); o vPag vai zerado.
+    if (tPag === '90' && modelo === '55') rawVPag = 0;
+    // NFC-e (65) não aceita sem pagamento com valor: converte para 99 (Outros).
+    if (tPag === '90' && modelo === '65' && docTotal > 0) {
       tPag = '99';
       if (!rawVPag || rawVPag <= 0) rawVPag = docTotal;
     }
@@ -1229,7 +1235,7 @@ function buildPaymentPayload(doc: any) {
 
   const primary = detPag[0];
   const pagamentosObj = Object.fromEntries(detPag.map((pag, idx) => [String(idx + 1), pag]));
-  const vTroco = Number(firstPresent(entrada.vTroco, entrada.troco, 0));
+  const vTroco = exigeSemPagamento ? 0 : Number(firstPresent(entrada.vTroco, entrada.troco, 0));
   const pagBlock = { ...(vTroco > 0 ? { vTroco: vTroco.toFixed(2) } : {}), detPag: pagamentosObj };
 
   return { detPag, primary, pagamentosObj, pagBlock, vTroco };
@@ -1868,6 +1874,17 @@ Deno.serve(async (req) => {
           // Pedido de compra do cliente (xPed / nItemPed): opcional, vem do Emit por item
           ...(item.x_ped ? { x_ped: String(item.x_ped).trim().slice(0, 15), xPed: String(item.x_ped).trim().slice(0, 15) } : {}),
           ...(item.x_ped && item.n_item_ped ? { n_item_ped: String(item.n_item_ped).replace(/\D/g, '').slice(0, 6), nItemPed: String(item.n_item_ped).replace(/\D/g, '').slice(0, 6) } : {}),
+          // Rastreabilidade de lote (tag rastro, NT2016_002): opcional, vem do Emit por item
+          ...(item.n_lote && item.d_fab && item.d_val ? {
+            n_lote: String(item.n_lote).trim().slice(0, 20),
+            nLote: String(item.n_lote).trim().slice(0, 20),
+            q_lote: Number(item.q_lote ?? quantidade),
+            qLote: Number(item.q_lote ?? quantidade),
+            d_fab: String(item.d_fab).slice(0, 10),
+            dFab: String(item.d_fab).slice(0, 10),
+            d_val: String(item.d_val).slice(0, 10),
+            dVal: String(item.d_val).slice(0, 10),
+          } : {}),
           // DIFAL (ICMSUFDest) calculado pelo Emit: repassado ao motor PHP
           ...(item.icms_uf_dest && typeof item.icms_uf_dest === 'object' ? { icms_uf_dest: item.icms_uf_dest } : {}),
           // ICMS: regime Simples (CRT 1/4) usa CSOSN; regime Normal (CRT 3) usa CST
@@ -2639,6 +2656,19 @@ Deno.serve(async (req) => {
             { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
           );
         }
+      }
+
+      if (!response.ok && respostaIndicaSefazIndisponivel(responseData)) {
+        // SEFAZ fora do ar: nao rejeita a nota. Fica pendente e a fila (process-nfe-queue) reenvia sozinha.
+        const msgIndisp = 'SEFAZ indisponível no momento — a nota será reenviada automaticamente quando ela voltar.';
+        await supabase.from('nfe').update({
+          status: 'pendente',
+          erro_processamento: msgIndisp,
+        }).eq('id', nfeId).neq('status', 'autorizada');
+        return new Response(
+          JSON.stringify({ success: false, sefaz_indisponivel: true, error: msgIndisp, data: { id: nfeId, status: 'pendente' } }),
+          { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+        );
       }
 
       if (!response.ok) {
@@ -4039,6 +4069,8 @@ async function handleMdfeEmit(supabase: any, mdfeId: string) {
       info_adicional: mdfe.info_adicional || null,
       lacres: Array.isArray(pe.lacres) ? pe.lacres : [],
       ciot: Array.isArray(pe.ciot) ? pe.ciot : [],
+      // infPag (pagamento do frete): obrigatorio na carga lotacao (rejeicao 302)
+      pagamento: pe.pagamento || null,
       // tpEmit SEFAZ: 1=Prestador de Serviço de Transporte (exige seguro), 2=Carga Própria, 3=Prestador CT-e Globalizado
       // Default seguro = carga própria (2) para evitar rejeição 698 quando ERP não envia o campo
       tp_emit: Number(mdfe.tp_emit ?? pe.tp_emit ?? 2),
@@ -4078,9 +4110,12 @@ async function handleMdfeEmit(supabase: any, mdfeId: string) {
     || (data.status && ['rejeitada','denegada','erro'].includes(String(data.status).toLowerCase()));
 
   if (hasErr) {
-    const errMsg = data.erro || data.error || data.motivo || data.xMotivo || 'Erro na API fiscal MDF-e';
+    const indispMdfe = respostaIndicaSefazIndisponivel(data);
+    const errMsg = indispMdfe
+      ? 'SEFAZ indisponível no momento — o MDF-e será reenviado automaticamente quando ela voltar.'
+      : (data.erro || data.error || data.motivo || data.xMotivo || 'Erro na API fiscal MDF-e');
     await supabase.from('mdfe').update({
-      status: 'rejeitada',
+      status: indispMdfe ? 'pendente' : 'rejeitada',
       erro_processamento: String(errMsg).substring(0, 1000),
       motivo_retorno: JSON.stringify(data).substring(0, 1000),
       codigo_retorno: data.cStat || data.codigo || (data.php_error ? 'PHP_FATAL' : null),
@@ -4478,6 +4513,13 @@ function cteApi2Payload(cte: any, empresa: any) {
       quantidade_carga: p.quantidade_carga ?? 0,
       taf: p.taf ?? null,
       nro_reg_estadual: p.nro_reg_estadual ?? null,
+      ind_ie_toma: p.ind_ie_toma ?? null,
+      veiculo: p.veiculo ?? null,
+      seguro: p.seguro ?? null,
+      tp_fretamento: p.tp_fretamento ?? null,
+      data_viagem: p.data_viagem ?? null,
+      tributos_federais: p.tributos_federais ?? null,
+      ibs_cbs: p.ibs_cbs ?? null,
       info_adicional: cte.info_adicional ?? null,
     },
   };
@@ -4537,9 +4579,12 @@ async function handleCteEmit(supabase: any, cteId: string) {
 
   const hasErr = !resp.ok || data.erro || data.error || data.sucesso === false || data.success === false;
   if (hasErr) {
-    const errMsg = data.erro || data.error || data.xMotivo || 'Erro na API fiscal CT-e';
+    const indispCte = respostaIndicaSefazIndisponivel(data);
+    const errMsg = indispCte
+      ? 'SEFAZ indisponível no momento — o CT-e será reenviado automaticamente quando ela voltar.'
+      : (data.erro || data.error || data.xMotivo || 'Erro na API fiscal CT-e');
     await supabase.from('cte').update({
-      status: 'rejeitada',
+      status: indispCte ? 'pendente' : 'rejeitada',
       erro_processamento: String(errMsg).substring(0, 1000),
       motivo_retorno: String(data.xMotivo || errMsg).substring(0, 1000),
       codigo_retorno: data.cStat || (data.php_error ? 'PHP_FATAL' : null),
